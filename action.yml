@@ -1,0 +1,74 @@
+name: 'Ganglia Diagrams'
+description: 'Index the repo with gng and upload architecture / hotspots / ER diagrams to ganglia.dev'
+author: 'Ganglia'
+branding:
+  icon: 'git-branch'
+  color: 'gray-dark'
+
+inputs:
+  license-key:
+    description: 'Ganglia license key (e.g. ${{ secrets.GANGLIA_LICENSE_KEY }})'
+    required: true
+  api-base:
+    description: 'Override API base URL. Defaults to https://api.ganglia.dev.'
+    required: false
+    default: ''
+  working-directory:
+    description: 'Path to the repo root to analyze. Defaults to the workspace root.'
+    required: false
+    default: '.'
+  index-timeout-seconds:
+    description: 'How long to let the indexer run before rendering diagrams. Increase for large repos.'
+    required: false
+    default: '45'
+  gng-version:
+    description: 'npm tag or version to install (e.g. "latest", "0.9.109"). Defaults to latest.'
+    required: false
+    default: 'latest'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install gng
+      shell: bash
+      run: |
+        set -euo pipefail
+        npm install -g "@ganglia/cli@${{ inputs.gng-version }}"
+        gng --version
+
+    - name: Index repository
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        # gng watch builds the index in the background. We let it run for a
+        # bounded window so the action stays predictable even on cold caches.
+        gng watch . &
+        WATCHER_PID=$!
+        TIMEOUT="${{ inputs.index-timeout-seconds }}"
+        SLEPT=0
+        STATS_PREV=""
+        while [ "$SLEPT" -lt "$TIMEOUT" ]; do
+          sleep 5
+          SLEPT=$((SLEPT + 5))
+          # Bail early once gng stats reports the same head three times in a
+          # row AND the graph is non-empty — that's our steady-state signal.
+          STATS_NOW="$(gng stats -p . 2>/dev/null | head -3 || true)"
+          if [ -n "$STATS_NOW" ] && [ "$STATS_NOW" = "$STATS_PREV" ]; then
+            echo "Graph is steady after ${SLEPT}s; stopping watcher."
+            break
+          fi
+          STATS_PREV="$STATS_NOW"
+        done
+        kill "$WATCHER_PID" 2>/dev/null || true
+        wait "$WATCHER_PID" 2>/dev/null || true
+
+    - name: Render and upload diagrams
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GNG_LICENSE_KEY: ${{ inputs.license-key }}
+        GNG_API_BASE: ${{ inputs.api-base }}
+      run: |
+        set -euo pipefail
+        gng diagrams
